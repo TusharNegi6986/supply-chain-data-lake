@@ -16,6 +16,15 @@ venv/
 
 # Environment variables
 .env
+.env.*
+!.env.example
+
+# Private keys and secret bundles
+*.key
+*.pem
+*.p12
+*.pfx
+.secrets/
 
 # Nested accidental folder
 backend/backend/
