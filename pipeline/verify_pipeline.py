@@ -1,4 +1,4 @@
-from db import get_connection
+from db import close_resource, cursor_scope, get_connection
 
 
 EXPECTED = {
@@ -18,7 +18,7 @@ def verify_pipeline():
     failures = []
 
     try:
-        with conn.cursor() as cursor:
+        with cursor_scope(conn) as cursor:
 
             checks = {
                 "orders_processed": "SELECT COUNT(*) FROM staging.orders_processed",
@@ -56,7 +56,7 @@ def verify_pipeline():
         print("\nDATA QUALITY CHECK PASSED")
 
     finally:
-        conn.close()
+        close_resource(conn)
 
 
 if __name__ == "__main__":

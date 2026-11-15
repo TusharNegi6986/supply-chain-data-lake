@@ -1,7 +1,12 @@
 import csv
 from pathlib import Path
 
-from db import get_connection
+from db import (
+    close_resource,
+    cursor_scope,
+    get_connection,
+    rollback_preserving_error,
+)
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -35,7 +40,7 @@ def load_processed_data():
                 for column in columns
             )
 
-            with conn.cursor() as cursor:
+            with cursor_scope(conn) as cursor:
 
                 cursor.execute(
                     f"TRUNCATE TABLE {TARGET_TABLE};"
@@ -62,11 +67,11 @@ def load_processed_data():
         print(f"Rows loaded into {TARGET_TABLE}")
 
     except Exception:
-        conn.rollback()
+        rollback_preserving_error(conn)
         raise
 
     finally:
-        conn.close()
+        close_resource(conn)
 
 
 if __name__ == "__main__":

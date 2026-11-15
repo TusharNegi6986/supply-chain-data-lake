@@ -1,14 +1,19 @@
 import sys
 from pathlib import Path
 
-from db import get_connection
+from db import (
+    close_resource,
+    cursor_scope,
+    get_connection,
+    rollback_preserving_error,
+)
 
 
 def refresh_fact_table():
     conn = get_connection()
 
     try:
-        with conn.cursor() as cursor:
+        with cursor_scope(conn) as cursor:
             cursor.execute("""
                 TRUNCATE TABLE analytics.fact_order_items;
 
@@ -88,11 +93,11 @@ def refresh_fact_table():
             print("WARNING: Expected 180519 rows.")
 
     except Exception:
-        conn.rollback()
+        rollback_preserving_error(conn)
         raise
 
     finally:
-        conn.close()
+        close_resource(conn)
 
 
 if __name__ == "__main__":
