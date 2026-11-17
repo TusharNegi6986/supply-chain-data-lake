@@ -1,11 +1,30 @@
 import csv
 import json
+import os
 from pathlib import Path
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 RAW_DIR = PROJECT_ROOT / "datalake" / "raw"
 REPORT_DIR = PROJECT_ROOT / "pipeline" / "reports"
+BUSINESS_RULES_MODE_ENV = "PIPELINE_BUSINESS_RULES_MODE"
+
+REQUIRED_ROW_COUNTS = (
+    "duplicate_order_item_ids",
+    "missing_order_ids",
+    "missing_customer_ids",
+    "missing_product_ids",
+    "missing_order_item_ids",
+)
+
+BUSINESS_RULE_FAILURE_COUNTS = (
+    "invalid_late_delivery_risk",
+    "invalid_quantities",
+    "invalid_product_prices",
+    "invalid_shipping_days",
+    "missing_order_dates",
+    "missing_shipping_dates",
+)
 
 
 EXPECTED_COLUMNS = [
@@ -70,7 +89,7 @@ def validate_schema(file_path):
 
     with open(file_path, "r", encoding="latin1", newline="") as file:
         reader = csv.reader(file)
-        actual_columns = next(reader)
+        actual_columns = next(reader, [])
 
     result = {
         "expected_columns": len(EXPECTED_COLUMNS),
@@ -111,10 +130,10 @@ def validate_rows(file_path):
         for row in reader:
             total_rows += 1
 
-            order_id = row["Order Id"].strip()
-            customer_id = row["Customer Id"].strip()
-            product_id = row["Product Card Id"].strip()
-            order_item_id = row["Order Item Id"].strip()
+            order_id = (row.get("Order Id") or "").strip()
+            customer_id = (row.get("Customer Id") or "").strip()
+            product_id = (row.get("Product Card Id") or "").strip()
+            order_item_id = (row.get("Order Item Id") or "").strip()
 
             if not order_id:
                 missing_order_ids += 1
@@ -161,13 +180,21 @@ def validate_business_rules(file_path):
 
         for row in reader:
 
-            late_risk = row["Late_delivery_risk"].strip()
-            quantity = row["Order Item Quantity"].strip()
-            product_price = row["Order Item Product Price"].strip()
-            shipping_days = row["Days for shipping (real)"].strip()
-            order_date = row["order date (DateOrders)"].strip()
-            shipping_date = row["shipping date (DateOrders)"].strip()
-            shipping_mode = row["Shipping Mode"].strip()
+            late_risk = (row.get("Late_delivery_risk") or "").strip()
+            quantity = (row.get("Order Item Quantity") or "").strip()
+            product_price = (
+                row.get("Order Item Product Price") or ""
+            ).strip()
+            shipping_days = (
+                row.get("Days for shipping (real)") or ""
+            ).strip()
+            order_date = (
+                row.get("order date (DateOrders)") or ""
+            ).strip()
+            shipping_date = (
+                row.get("shipping date (DateOrders)") or ""
+            ).strip()
+            shipping_mode = (row.get("Shipping Mode") or "").strip()
 
             if late_risk not in {"0", "1"}:
                 invalid_late_risk += 1
@@ -213,39 +240,80 @@ def validate_business_rules(file_path):
     }
 
 
+def _business_rules_are_required():
+    mode = os.getenv(BUSINESS_RULES_MODE_ENV, "optional").strip().lower()
+    if mode not in {"required", "optional"}:
+        raise ValueError(
+            f"{BUSINESS_RULES_MODE_ENV} must be 'required' or 'optional'."
+        )
+    return mode == "required"
+
+
+def _write_report(report):
+    REPORT_DIR.mkdir(parents=True, exist_ok=True)
+    report_file = REPORT_DIR / "validation_report.json"
+    with open(report_file, "w", encoding="utf-8") as file:
+        json.dump(report, file, indent=4)
+    print("\nValidation report generated:")
+    print(report_file)
+
+
 def main():
     main_file = RAW_DIR / "DataCoSupplyChainDataset.csv"
+    business_rules_required = _business_rules_are_required()
 
     schema_result = validate_schema(main_file)
+    report = {
+        "file": main_file.name,
+        "schema_validation": schema_result,
+        "row_validation": None,
+        "business_rule_validation": None,
+    }
 
     if not schema_result["passed"]:
         print("Schema validation: FAILED")
-        return
+        report["overall_status"] = "FAILED"
+        _write_report(report)
+        return 1
 
     print("Schema validation: PASSED")
 
     row_result = validate_rows(main_file)
     business_result = validate_business_rules(main_file)
 
-    report = {
-        "file": main_file.name,
-        "schema_validation": schema_result,
-        "row_validation": row_result,
-        "business_rule_validation": business_result,
-    }
+    row_failures = [
+        name
+        for name in REQUIRED_ROW_COUNTS
+        if row_result[name] > 0
+    ]
+    if row_result["total_rows"] == 0:
+        row_failures.insert(0, "total_rows")
+    row_result["passed"] = not row_failures
+    row_result["failed_checks"] = row_failures
 
-    report["overall_status"] = "PASSED"
+    business_failures = [
+        name
+        for name in BUSINESS_RULE_FAILURE_COUNTS
+        if business_result[name] > 0
+    ]
+    business_result["passed"] = not business_failures
+    business_result["required"] = business_rules_required
+    business_result["failed_checks"] = business_failures
 
-    REPORT_DIR.mkdir(parents=True, exist_ok=True)
+    report["row_validation"] = row_result
+    report["business_rule_validation"] = business_result
+    required_checks_passed = (
+        row_result["passed"]
+        and (not business_rules_required or business_result["passed"])
+    )
+    report["overall_status"] = (
+        "PASSED" if required_checks_passed else "FAILED"
+    )
 
-    report_file = REPORT_DIR / "validation_report.json"
+    _write_report(report)
 
-    with open(report_file, "w", encoding="utf-8") as file:
-        json.dump(report, file, indent=4)
-
-    print("\nValidation report generated:")
-    print(report_file)
+    return 0 if required_checks_passed else 1
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
