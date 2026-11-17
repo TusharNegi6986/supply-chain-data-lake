@@ -36,7 +36,9 @@ def test_upload_rejects_unsupported_extension():
 @patch("app.api.datasets.get_processed_dataset_dir")
 @patch("app.api.datasets.get_raw_dataset_dir")
 @patch("app.api.datasets.create_dataset_id", return_value="ds_test123")
+@patch("app.api.datasets.execute_query")
 def test_upload_valid_csv(
+    mock_execute_query,
     mock_id,
     mock_raw_dir,
     mock_processed_dir,
@@ -85,6 +87,22 @@ def test_upload_valid_csv(
     assert body["semantic_mapping"] == {"order_id": "Order ID"}
     mock_to_parquet.assert_called_once()
     mock_load.assert_called_once()
+    mock_execute_query.assert_called_once()
+    query, params = mock_execute_query.call_args.args
+    assert "INSERT INTO metadata.uploaded_datasets" in query
+    assert "ON CONFLICT (dataset_id) DO NOTHING" in query
+    assert params[0:6] == (
+        "ds_test123",
+        "orders.csv",
+        "csv",
+        len(b"order_id\n1\n2\n"),
+        "test-sha256",
+        2,
+    )
+    assert params[10] == '{"order_id": "Order ID"}'
+    assert params[11] == str(raw_dir / "orders.csv")
+    assert params[12] == str(processed_dir / "data.parquet")
+    assert params[13] == "completed"
 
 
 @patch("app.api.datasets.fetch_one", return_value=None)
@@ -141,6 +159,10 @@ def test_dataset_details_uses_filesystem_fallback(
     assert body["dataset"]["row_count"] == 2
     assert body["dataset"]["sha256"] == "test-sha256"
     mock_fetch_one.assert_called_once()
+    query, params = mock_fetch_one.call_args.args
+    assert "FROM metadata.uploaded_datasets" in query
+    assert "WHERE dataset_id = %s" in query
+    assert params == (dataset_id,)
 
 def test_semantic_mapping_supports_unrelated_datasets():
     import pandas as pd
@@ -178,12 +200,19 @@ def test_list_datasets_returns_empty_list(
     response = client.get("/api/datasets")
 
     assert response.status_code == 200
+    assert response.json() == {"total": 0, "datasets": []}
 
 
-def test_dataset_details_returns_404_for_missing_dataset():
+@patch("app.api.datasets.fetch_one", return_value=None)
+def test_dataset_details_returns_404_for_missing_dataset(mock_fetch_one):
     response = client.get("/api/datasets/ds_does_not_exist")
 
     assert response.status_code == 404
+    mock_fetch_one.assert_called_once()
+    query, params = mock_fetch_one.call_args.args
+    assert "FROM metadata.uploaded_datasets" in query
+    assert "WHERE dataset_id = %s" in query
+    assert params == ("ds_does_not_exist",)
 
 
 @patch("app.api.datasets.MAX_FILE_SIZE", 10)
