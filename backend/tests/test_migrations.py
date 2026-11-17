@@ -1,0 +1,219 @@
+import ast
+import re
+import sys
+from pathlib import Path
+from unittest.mock import Mock
+
+import pytest
+
+BACKEND_DIR = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(BACKEND_DIR))
+
+from app import migrate
+
+
+def _migration(directory, name, contents="SELECT 1;"):
+    path = directory / name
+    path.write_text(contents, encoding="utf-8")
+    return path
+
+
+@pytest.fixture
+def mock_connection():
+    connection = Mock()
+    cursor = connection.cursor.return_value
+    cursor.fetchall.return_value = []
+    return connection, cursor
+
+
+def test_discover_migrations_returns_sql_files_in_name_order(tmp_path):
+    second = _migration(tmp_path, "0002_second.sql")
+    first = _migration(tmp_path, "0001_first.sql")
+    (tmp_path / "notes.txt").write_text("ignored", encoding="utf-8")
+
+    assert migrate.discover_migrations(tmp_path) == [first, second]
+
+
+def test_applied_migrations_are_skipped(tmp_path, mock_connection):
+    connection, cursor = mock_connection
+    first = _migration(tmp_path, "0001_first.sql", "FIRST MIGRATION")
+    second = _migration(tmp_path, "0002_second.sql", "SECOND MIGRATION")
+    cursor.fetchall.return_value = [(first.stem,)]
+
+    applied = migrate.apply_migrations(connection, tmp_path)
+
+    executed_sql = [
+        call.args[0]
+        for call in cursor.execute.call_args_list
+    ]
+    assert applied == [second.stem]
+    assert "FIRST MIGRATION" not in executed_sql
+    assert "SECOND MIGRATION" in executed_sql
+
+
+def test_successful_migration_is_recorded_after_execution(
+    tmp_path,
+    mock_connection,
+):
+    connection, cursor = mock_connection
+    migration = _migration(
+        tmp_path,
+        "0001_initial.sql",
+        "CREATE TABLE example (id INTEGER);",
+    )
+
+    applied = migrate.apply_migrations(connection, tmp_path)
+
+    assert applied == [migration.stem]
+    migration_call = next(
+        call
+        for call in cursor.execute.call_args_list
+        if call.args[0] == "CREATE TABLE example (id INTEGER);"
+    )
+    tracking_call = next(
+        call
+        for call in cursor.execute.call_args_list
+        if f"INSERT INTO {migrate.MIGRATION_TABLE}" in call.args[0]
+    )
+    assert cursor.execute.call_args_list.index(migration_call) < (
+        cursor.execute.call_args_list.index(tracking_call)
+    )
+    assert tracking_call.args[1] == (migration.stem,)
+    assert connection.commit.call_count == 2
+
+
+def test_failed_migration_is_not_recorded_and_error_is_clear(
+    tmp_path,
+    mock_connection,
+):
+    connection, cursor = mock_connection
+    _migration(tmp_path, "0001_broken.sql", "BROKEN MIGRATION")
+
+    def fail_migration(sql, params=None):
+        if sql == "BROKEN MIGRATION":
+            raise RuntimeError("database rejected migration")
+
+    cursor.execute.side_effect = fail_migration
+
+    with pytest.raises(
+        migrate.MigrationError,
+        match=r"Failed to apply migration 0001_broken",
+    ) as error:
+        migrate.apply_migrations(connection, tmp_path)
+
+    assert isinstance(error.value.__cause__, RuntimeError)
+    assert connection.rollback.call_count == 1
+    assert connection.commit.call_count == 1
+    assert not any(
+        f"INSERT INTO {migrate.MIGRATION_TABLE}" in call.args[0]
+        for call in cursor.execute.call_args_list
+    )
+
+
+def test_migration_runner_uses_shared_connection_and_closes_it(monkeypatch):
+    connection = Mock()
+    connect = Mock(return_value=connection)
+    apply = Mock(return_value=["0001_initial"])
+    close = Mock()
+    monkeypatch.setattr(migrate, "connect_db", connect)
+    monkeypatch.setattr(migrate, "apply_migrations", apply)
+    monkeypatch.setattr(migrate, "close_resource", close)
+
+    result = migrate.run_migrations()
+
+    assert result == ["0001_initial"]
+    connect.assert_called_once_with()
+    apply.assert_called_once_with(connection)
+    close.assert_called_once_with(connection)
+
+
+def test_main_reports_connection_failure_without_raising(
+    monkeypatch,
+    capsys,
+):
+    connection_error = RuntimeError(
+        "Could not connect to PostgreSQL. "
+        "Verify the database service and connection settings."
+    )
+    connect = Mock(side_effect=connection_error)
+    monkeypatch.setattr(migrate, "connect_db", connect)
+
+    result = migrate.main()
+
+    captured = capsys.readouterr()
+    assert result == 1
+    assert "Migration failed:" in captured.err
+    assert str(connection_error) in captured.err
+    connect.assert_called_once_with()
+
+
+def test_metadata_migration_covers_api_insert_and_select_columns():
+    backend_dir = Path(__file__).resolve().parents[1]
+    api_source = (
+        backend_dir / "app" / "api" / "datasets.py"
+    ).read_text(encoding="utf-8")
+    migration_sql = (
+        migrate.MIGRATIONS_DIR
+        / "0001_initial_schemas_and_dataset_metadata.sql"
+    ).read_text(encoding="utf-8")
+
+    insert_match = re.search(
+        r"INSERT INTO metadata\.uploaded_datasets\s*\((.*?)\)\s*VALUES",
+        api_source,
+        flags=re.DOTALL,
+    )
+    select_match = re.search(
+        r"SELECT\s+(.*?)\s+FROM metadata\.uploaded_datasets",
+        api_source,
+        flags=re.DOTALL,
+    )
+    assert insert_match is not None
+    assert select_match is not None
+
+    insert_columns = set(
+        re.findall(r"\b[a-z_][a-z_0-9]*\b", insert_match.group(1))
+    )
+    select_columns = set(
+        re.findall(r"\b[a-z_][a-z_0-9]*\b", select_match.group(1))
+    )
+    table_match = re.search(
+        r"CREATE TABLE IF NOT EXISTS metadata\.uploaded_datasets\s*"
+        r"\((.*?)\);",
+        migration_sql,
+        flags=re.DOTALL,
+    )
+    assert table_match is not None
+    defined_columns = set(
+        re.findall(
+            r"^\s*([a-z_][a-z_0-9]*)\s+[A-Z]",
+            table_match.group(1),
+            flags=re.MULTILINE,
+        )
+    )
+
+    assert insert_columns <= defined_columns
+    assert select_columns <= defined_columns
+    assert "dataset_id TEXT PRIMARY KEY" in table_match.group(1)
+    assert (
+        "uploaded_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP"
+        in table_match.group(1)
+    )
+
+    module = ast.parse(api_source)
+    insert_call = next(
+        node
+        for node in ast.walk(module)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "execute_query"
+        and node.args
+        and isinstance(node.args[0], ast.Constant)
+        and "INSERT INTO metadata.uploaded_datasets" in node.args[0].value
+    )
+    values_clause = re.search(
+        r"\bVALUES\s*\((.*?)\)",
+        insert_call.args[0].value,
+        flags=re.DOTALL,
+    )
+    assert values_clause is not None
+    assert len(insert_call.args[1].elts) == values_clause.group(1).count("%s")
