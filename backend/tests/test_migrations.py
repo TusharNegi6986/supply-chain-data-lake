@@ -219,7 +219,7 @@ def test_metadata_migration_covers_api_insert_and_select_columns():
     assert len(insert_call.args[1].elts) == values_clause.group(1).count("%s")
 
 
-def test_core_staging_migration_is_discovered_after_foundation():
+def test_migrations_are_discovered_in_version_order():
     migration_names = [
         path.name for path in migrate.discover_migrations()
     ]
@@ -227,6 +227,7 @@ def test_core_staging_migration_is_discovered_after_foundation():
     assert migration_names == [
         "0001_initial_schemas_and_dataset_metadata.sql",
         "0002_core_staging_tables.sql",
+        "0003_operational_tables_and_seed_data.sql",
     ]
 
 
@@ -262,3 +263,67 @@ def test_core_staging_migration_matches_existing_table_definitions():
         assert re.sub(r"\s+", " ", migration_tables[table_name]).strip() == (
             re.sub(r"\s+", " ", source_definition).strip()
         )
+
+
+def test_operational_migration_matches_existing_table_definitions():
+    repository_root = Path(__file__).resolve().parents[2]
+    source_path = (
+        repository_root / "sql" / "staging" / "operational_seed_tables.sql"
+    )
+    migration_path = (
+        migrate.MIGRATIONS_DIR
+        / "0003_operational_tables_and_seed_data.sql"
+    )
+
+    uncommented_source = []
+    for line in source_path.read_text(encoding="utf-8").splitlines():
+        if line.startswith("\ufeff"):
+            line = line[1:]
+        if line.startswith("-- "):
+            line = line[3:]
+        uncommented_source.append(line)
+
+    table_pattern = re.compile(
+        r"CREATE TABLE IF NOT EXISTS staging\.(\w+)\s*"
+        r"\((.*?)\);",
+        flags=re.DOTALL,
+    )
+    source_tables = dict(table_pattern.findall("\n".join(uncommented_source)))
+    migration_sql = migration_path.read_text(encoding="utf-8")
+    migration_tables = dict(table_pattern.findall(migration_sql))
+
+    assert migration_tables.keys() == source_tables.keys()
+    for table_name, source_definition in source_tables.items():
+        assert re.sub(r"\s+", " ", migration_tables[table_name]).strip() == (
+            re.sub(r"\s+", " ", source_definition).strip()
+        )
+
+
+def test_operational_seed_inserts_match_source_and_are_repeatable():
+    repository_root = Path(__file__).resolve().parents[2]
+    source_sql = (
+        repository_root / "sql" / "staging" / "seed_data.sql"
+    ).read_text(encoding="utf-8")
+    migration_sql = (
+        migrate.MIGRATIONS_DIR
+        / "0003_operational_tables_and_seed_data.sql"
+    ).read_text(encoding="utf-8")
+    insert_pattern = re.compile(
+        r"INSERT INTO staging\.seed_(?:suppliers|warehouses)\s*"
+        r"\(.*?;",
+        flags=re.DOTALL,
+    )
+
+    source_inserts = [
+        re.sub(r"\s+", " ", statement).strip()
+        for statement in insert_pattern.findall(source_sql)
+    ]
+    migration_inserts = [
+        re.sub(r"\s+", " ", statement).strip()
+        for statement in insert_pattern.findall(migration_sql)
+    ]
+
+    assert migration_inserts == source_inserts
+    assert len(migration_inserts) == 2
+    assert "ON CONFLICT (supplier_id) DO UPDATE SET" in migration_inserts[0]
+    assert "ON CONFLICT (warehouse_id) DO UPDATE SET" in migration_inserts[1]
